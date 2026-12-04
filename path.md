@@ -570,3 +570,39 @@ $env:SAVE_UTTERANCES="debug/utterances"; uv run server.py     # talk; each sente
 uv run agent/compare_stt.py debug/utterances                   # all models side by side (+ WER with .ref.txt)
 $env:STT_MODEL="nemo80"   # or nemo480 / zipformer20m / whisper
 ```
+
+### 8.5 Back to Whisper, now with streaming (sherpa-onnx removed)
+**Decision**: dropped sherpa-onnx (Zipformer / NeMo). Whisper is the STT again, but streaming.
+Sections 8.1 and 8.4 stay as history of what I tried.
+
+**Built**: `agent/stt_streaming.py` → `WhisperStreamingSTT(stt=WhisperSTT(...), vad=vad)`.
+
+**Idea: fake streaming for a batch model**
+Whisper can't decode chunk by chunk. So, while I talk, it re-transcribes everything said so far:
+```
+frames → Silero VAD
+   START_OF_SPEECH → start collecting audio
+   speaking        → every 1 s of new speech: Whisper(all audio so far) → INTERIM (live captions)
+   END_OF_SPEECH   → Whisper(whole utterance) → FINAL → turn detector / Gemini
+```
+- Built on LiveKit's own `stt.StreamAdapter` (VAD + batch STT → FINAL only). I subclassed it and added the interim step.
+- An interim is skipped while Whisper is still busy, so slow CPU = fewer interims, never a growing queue.
+- The VAD stream's `frames` are at the input rate (48 kHz); `WhisperSTT` resamples to 16 kHz itself.
+
+**Measured** (`libri0.wav`, base.en, real-time feed, laptop)
+- Interims every about 1.5 s: "After early night" → "...the yellow lamp" → "...light up here."
+- FINAL about 1.7 s after speech end (includes waiting for an in-flight interim).
+
+**Trade-offs vs sherpa**
+- More robust on my voice and accent (680k h training), with punctuation.
+- FINAL is still batch-speed (about 1.2–1.7 s after I stop); interims are for captions, not speed.
+- More CPU while talking (repeated Whisper runs). On battery, try `STT_MODEL=tiny.en`.
+
+**Commands**
+```
+uv run agent/stt_streaming.py speech.wav                       # interim + final events with timing
+$env:STT_MODEL="tiny.en"; uv run server.py                     # pick Whisper size (download first)
+uv run agent/compare_stt.py debug/utterances tiny.en base.en   # sizes side by side on my voice
+```
+
+**Gotcha**: switching size needs the model downloaded first (server runs with `HF_HUB_OFFLINE=1`).

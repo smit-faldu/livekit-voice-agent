@@ -1,6 +1,6 @@
 """The voice assistant: LiveKit AgentSession wiring all local pieces together.
 
-  mic -> Silero VAD -> turn detector -> streaming STT (sherpa-onnx) -> LangGraph (Gemini) -> PiperTTS -> speaker
+  mic -> Silero VAD -> turn detector -> streaming Whisper STT (interim + final) -> LangGraph (Gemini) -> PiperTTS -> speaker
 
 Everything runs on this machine except the Gemini call (text only).
 Normally started by `server.py` (one process for API + frontend + agent).
@@ -31,7 +31,7 @@ from livekit.plugins import langchain, silero
 sys.path.insert(0, str(Path(__file__).parent.parent))  # `agent.` imports when run as a script
 from agent.graph import build_graph
 from agent.stt_local import WhisperSTT
-from agent.stt_streaming import SherpaStreamingSTT
+from agent.stt_streaming import WhisperStreamingSTT
 from agent.tts_local import PiperTTS
 
 load_dotenv(".env.local")
@@ -39,28 +39,18 @@ logger = logging.getLogger("assistant")
 AGENT_NAME = "assistant"  # the token endpoint dispatches this name
 
 
-# Pick the STT with env STT_MODEL (try each on YOUR voice, see agent/compare_stt.py):
-#   zipformer20m  streaming, fastest, smallest; trained on audiobooks only -> weak on accents/real mics
-#   nemo80        streaming NVIDIA FastConformer, 80 ms lookahead; trained on far more varied speech
-#   nemo480       same model, 480 ms lookahead: more accurate, ~0.4 s more delay
-#   whisper       batch faster-whisper base.en: most robust, ~1 s slower (waits for the whole clip)
-STT_MODELS = {
-    "zipformer20m": lambda: SherpaStreamingSTT("sherpa-onnx-streaming-zipformer-en-20M-2023-02-17"),
-    # NeMo needs 0.5 s endpoint silence: at 0.3 s it splits sentences and drops words at the split.
-    "nemo80": lambda: SherpaStreamingSTT("sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8", endpoint_silence=0.5),
-    "nemo480": lambda: SherpaStreamingSTT("sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-480ms-int8", endpoint_silence=0.5),
-    "whisper": lambda: WhisperSTT(model="base.en"),
-}
-
-
 @functools.cache
 def load_models() -> dict:
     """Load every local model once per process (~0.6 GB RAM) and share it across sessions."""
+    # Turn detector needs VAD silence >= 0.25 s. It decides "finished?" from how you
+    # sound, so VAD can stop waiting early and the model confirms the end of turn.
+    vad = silero.VAD.load(min_silence_duration=0.3)
+    # Whisper is batch; WhisperStreamingSTT re-runs it while you talk for live interim text.
+    # STT_MODEL picks the Whisper size (tiny.en faster, small.en more accurate).
+    whisper = WhisperSTT(model=os.getenv("STT_MODEL", "base.en"))
     return {
-        # Turn detector needs VAD silence >= 0.25 s. It decides "finished?" from how you
-        # sound, so VAD can stop waiting early and the model confirms the end of turn.
-        "vad": silero.VAD.load(min_silence_duration=0.3),
-        "stt": STT_MODELS[os.getenv("STT_MODEL", "nemo80")](),
+        "vad": vad,
+        "stt": WhisperStreamingSTT(stt=whisper, vad=vad),
         "tts": PiperTTS(voice="en_US-lessac-low"),
     }
 
@@ -108,8 +98,8 @@ async def entrypoint(ctx: JobContext):
             endpointing={"min_delay": 0.3, "max_delay": 2.5},  # wait 0.3 s if sure you're done, up to 2.5 s if unsure
             interruption={"mode": "vad"},  # barge-in via VAD ("adaptive" is cloud-only)
             # Start Gemini on the transcript while the turn detector is still deciding.
-            # Streaming STT delivers text early, so the answer is often ready when the turn ends
-            # (measured: 3.9 s -> 2.9 s). Cost: an extra Gemini call if you pause and keep talking.
+            # Whisper's FINAL transcript lands while the turn detector is still deciding, so the
+            # answer is often ready when the turn ends. Cost: an extra Gemini call if you pause and keep talking.
             preemptive_generation={"enabled": True},
         ),
     )

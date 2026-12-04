@@ -40,12 +40,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 BIN = Path("/usr/local/bin")
 LOGS = ROOT / "debug" / "colab-logs"
-MODELS = {
-    # STT (streaming, default STT_MODEL=nemo80)
-    "models/sherpa/sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8":
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
-        "sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8.tar.bz2",
-}
 
 
 def sh(cmd: str, **kw):
@@ -95,10 +89,9 @@ def install_tools():
 
 def install_app():
     sh("uv sync")
-    for target, url in MODELS.items():
-        if not (ROOT / target).exists():
-            (ROOT / target).parent.mkdir(parents=True, exist_ok=True)
-            sh(f"curl -fsSL {url} | tar -xj -C {(ROOT / target).parent}")
+    # STT: faster-whisper (STT_MODEL, default base.en) into models/whisper; skipped if cached
+    model = os.getenv("STT_MODEL", "base.en")
+    sh(f"uv run python -c \"from faster_whisper import WhisperModel; WhisperModel('{model}', download_root='models/whisper')\"")
     if not (ROOT / "models/piper/en_US-lessac-low.onnx").exists():
         sh("uv run python -m piper.download_voices --download-dir models/piper en_US-lessac-low")
 
